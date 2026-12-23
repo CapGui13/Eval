@@ -1730,7 +1730,7 @@ function sortExactHolding(holding) {
 
 function parseQuickHand(raw) {
     const input = String(raw || '').trim();
-    if (!input) return null;
+    if (!input || quickInputIssues(input).length) return null;
 
     const marked = input;
     const suitMap = { '♠': 'S', '♥': 'H', '♦': 'D', '♣': 'C' };
@@ -1787,11 +1787,16 @@ function quickInputIssues(raw) {
     if (!input.trim()) return [];
     const issues = [];
     if (/[♠♥♦♣]/.test(input)) {
+        const firstMark = input.search(/[♠♥♦♣]/);
+        if (input.slice(0, firstMark).trim()) issues.push('texte avant la première couleur non reconnu');
+        const seenSuits = new Set();
         const re = /([♠♥♦♣])\s*([^♠♥♦♣]*)/g;
         let match;
         let found = 0;
         while ((match = re.exec(input))) {
             found++;
+            if (seenSuits.has(match[1])) issues.push(`${match[1]} : couleur indiquée plusieurs fois`);
+            seenSuits.add(match[1]);
             const detail = normalizeRanksDetailed(match[2]);
             for (const issue of detail.issues) issues.push(`${match[1]} : ${issue}`);
         }
@@ -4617,6 +4622,13 @@ function runEngineSelfTests() {
         check('parsing 4 couleurs', !!h && h.S === 'AKx' && h.H === 'QJ92' && h.D === 'T87');
         check('13 cartes comptées', h && handCardCount(h) === 13);
         check('HCP déterministe', h && highCardPoints(h) === 10);
+    });
+
+    scenario('Saisie / K&R', 'Couleurs marquées répétées et préfixes invalides', () => {
+        check('couleur répétée refusée', quickInputIssues('♠A♠R876♥AD32♦RV2♣V2').length > 0);
+        check('préfixe inconnu refusé', quickInputIssues('garbage ♠R876♥AD32♦RV2♣V2').length > 0);
+        check('aucune main silencieusement tronquée', parseQuickHand('♠A♠R876♥AD32♦RV2♣V2') === null);
+        check('main symbolique valide', handCardCount(parseQuickHand('♠R876♥AD32♦RV2♣V2')) === 13);
     });
 
     scenario('Saisie / K&R', 'Détection des doublons exacts', () => {
