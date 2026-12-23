@@ -1541,6 +1541,18 @@ function scoreContextLabel() { return `${nsIsVulnerable() ? 'Vulnérable' : 'Non
 
 let runGeneration = 0;
 let activeWorkers = [];
+let cancelCurrentSolve = null;
+// Cache only exact DDS inputs, scoped to this page's immutable embedded engine.
+const EXACT_DDS_CACHE = new Map();
+const EXACT_DDS_CACHE_LIMIT = MAX_MANUAL_SAMPLE_COUNT;
+function rememberExactTable(pbn, table) {
+    if (!table || typeof table !== 'object') return;
+    EXACT_DDS_CACHE.delete(pbn);
+    EXACT_DDS_CACHE.set(pbn, JSON.stringify(table));
+    if (EXACT_DDS_CACHE.size > EXACT_DDS_CACHE_LIMIT) {
+        EXACT_DDS_CACHE.delete(EXACT_DDS_CACHE.keys().next().value);
+    }
+}
 
 function krHas(hand, suit, rank) {
     return hand[suit].includes(rank);
@@ -2069,8 +2081,10 @@ function desiredWorkerCount() {
     const cores = Math.max(1, Number(navigator.hardwareConcurrency || 2));
     const memory = Number(navigator.deviceMemory || 0);
     const narrow = window.matchMedia && window.matchMedia('(max-width: 800px)').matches;
-    if (narrow || (memory && memory <= 4)) return Math.min(2, cores);
-    return Math.min(4, Math.max(2, cores - 1));
+    if ((memory && memory <= 4) || cores < 6) return Math.min(2, cores);
+    // Leave CPU headroom on mobile; only use six when memory and cores permit.
+    if (narrow) return Math.min(3, cores - 2);
+    return Math.min(memory >= 8 ? 6 : 4, cores - 2);
 }
 
 function terminateWorkers() {
@@ -2081,13 +2095,31 @@ function terminateWorkers() {
 }
 
 function cancelParRun(increment = true) {
-    if (increment) runGeneration++;
-    terminateWorkers();
+    if (increment) {
+        runGeneration++;
+        probabilityRunBusy = false;
+        manualRefineBusy = false;
+        const refine = document.getElementById('refineBtn');
+        if (refine) refine.disabled = false;
+    }
+    if (cancelCurrentSolve) cancelCurrentSolve(new Error('Calcul annulé.'));
+    else terminateWorkers();
 }
 
-function solveTablesWithWorkers(tasks, generation, onResult) {
+function solveTablesWithWorkers(tasks, generation, onResult, retainWorkers = false) {
     return new Promise((resolve, reject) => {
         if (!tasks.length) { resolve(); return; }
+        if (generation !== runGeneration) { reject(new Error('Calcul annulé.')); return; }
+        // Cache replays the *same* DDS response, never a similar hand or a sample approximation.
+        const pending = [];
+        try {
+            for (const task of tasks) {
+                if (EXACT_DDS_CACHE.has(task.pbn)) onResult(task.index, JSON.parse(EXACT_DDS_CACHE.get(task.pbn)));
+                else pending.push(task);
+            }
+        } catch (error) { reject(error); return; }
+        if (!pending.length) { resolve(); return; }
+        tasks = pending;
         const workerCount = Math.min(desiredWorkerCount(), tasks.length);
         let next = 0;
         let completed = 0;
@@ -2096,28 +2128,34 @@ function solveTablesWithWorkers(tasks, generation, onResult) {
         const fail = err => {
             if (settled) return;
             settled = true;
+            if (cancelCurrentSolve === fail) cancelCurrentSolve = null;
             terminateWorkers();
             reject(err instanceof Error ? err : new Error(String(err)));
         };
 
+        cancelCurrentSolve = fail;
         const assign = worker => {
             if (settled) return;
             if (generation !== runGeneration) { fail(new Error('Calcul annulé.')); return; }
             if (next >= tasks.length) return;
             const task = tasks[next++];
             worker._taskIndex = task.index;
+            worker._taskPbn = task.pbn;
             worker.postMessage({ type: 'solve', requestId: String(task.index), pbn: task.pbn });
         };
 
         for (let i = 0; i < workerCount; i++) {
             let worker;
             try {
-                worker = new Worker(getEmbeddedDdsWorkerUrl());
+                worker = activeWorkers[i];
+                if (!worker) {
+                    worker = new Worker(getEmbeddedDdsWorkerUrl());
+                    activeWorkers.push(worker);
+                }
             } catch (err) {
                 fail(err);
                 return;
             }
-            activeWorkers.push(worker);
             worker.onerror = event => fail(new Error(event && event.message || 'Worker DDS en erreur.'));
             worker.onmessage = event => {
                 const msg = event && event.data || {};
@@ -2125,11 +2163,16 @@ function solveTablesWithWorkers(tasks, generation, onResult) {
                 if (msg.type === 'error') { fail(new Error(msg.error || 'DDS en erreur.')); return; }
                 if (msg.type !== 'result') return;
                 const index = Number(msg.requestId);
-                try { onResult(index, msg.table); } catch (err) { fail(err); return; }
+                try {
+                    if (index !== worker._taskIndex) throw new Error('Réponse DDS inattendue.');
+                    rememberExactTable(worker._taskPbn, msg.table);
+                    onResult(index, msg.table);
+                } catch (err) { fail(err); return; }
                 completed++;
                 if (completed >= tasks.length) {
                     settled = true;
-                    terminateWorkers();
+                    if (cancelCurrentSolve === fail) cancelCurrentSolve = null;
+                    if (!retainWorkers) terminateWorkers();
                     resolve();
                     return;
                 }
@@ -4315,11 +4358,11 @@ async function calculateProbabilities() {
         return;
     }
 
+    cancelParRun(true);
     probabilityRunBusy = true;
     lastProbabilityHands = { n: JSON.parse(JSON.stringify(state.n)), s: JSON.parse(JSON.stringify(state.s)) };
     const refineRow = document.getElementById('refineRow');
     if (refineRow) refineRow.hidden = true;
-    cancelParRun(true);
     const generation = runGeneration;
     const baseDeal = {
         board: 1,
@@ -4377,11 +4420,11 @@ async function calculateProbabilities() {
                 document.getElementById('progressBar').style.width = `${pct.toFixed(2)}%`;
                 document.getElementById('parProgressText').textContent = `${previousTarget + stageDone} / ${target}`;
                 const available = solvedTables.filter(Boolean);
-                if (available.length >= 24 && (stageDone % 12 === 0 || stageDone === stageTotal)) {
+                if (available.length >= 24 && stageDone % 12 === 0 && stageDone !== stageTotal) {
                     renderContractSuggestions(state.n, state.s, available);
                     document.getElementById('parResults').hidden = false;
                 }
-            });
+            }, true);
 
             if (generation !== runGeneration) return;
             previousTarget = target;
@@ -4395,6 +4438,7 @@ async function calculateProbabilities() {
         }
 
         if (generation !== runGeneration) return;
+        terminateWorkers();
         startEssentialParCalculation(solvedTables.filter(Boolean), generation);
         document.getElementById('parLoading').hidden = true;
         document.getElementById('parResults').hidden = false;
@@ -4405,8 +4449,9 @@ async function calculateProbabilities() {
             : String(err && err.message || err || 'Erreur DDS.');
         showProbabilityError(message);
     } finally {
-        probabilityRunBusy = false;
         if (generation === runGeneration) {
+            terminateWorkers();
+            probabilityRunBusy = false;
             document.getElementById('calculateBtn').disabled = !validateHands().ok;
             if (lastProbabilityHands && lastContractTables.length) {
                 const totalKr = computeKaplanRubens(lastProbabilityHands.n) + computeKaplanRubens(lastProbabilityHands.s);
@@ -4424,6 +4469,7 @@ async function refineProbabilitiesManually() {
     const target = MANUAL_REFINE_STAGES.find(stage => stage > current);
     if (!target) return;
 
+    cancelParRun(true);
     manualRefineBusy = true;
     const row = document.getElementById('refineRow');
     const btn = document.getElementById('refineBtn');
@@ -4435,7 +4481,6 @@ async function refineProbabilitiesManually() {
     document.getElementById('progressBar').style.width = '0%';
     document.getElementById('parProgressText').textContent = `${current} / ${target}`;
 
-    cancelParRun(true);
     const generation = runGeneration;
     const state = { n: lastProbabilityHands.n, s: lastProbabilityHands.s };
     const baseDeal = {
@@ -4467,7 +4512,7 @@ async function refineProbabilitiesManually() {
             const pct = done / tasks.length * 100;
             document.getElementById('progressBar').style.width = `${pct.toFixed(2)}%`;
             document.getElementById('parProgressText').textContent = `${current + done} / ${target}`;
-            if (done % 72 === 0 || done === tasks.length) {
+            if (done % 72 === 0 && done !== tasks.length) {
                 renderContractSuggestions(state.n, state.s, extended.filter(Boolean));
             }
         });
@@ -4481,9 +4526,9 @@ async function refineProbabilitiesManually() {
     } catch (err) {
         if (generation === runGeneration) showProbabilityError(String(err && err.message || err || 'Erreur pendant l’affinage DDS.'));
     } finally {
-        manualRefineBusy = false;
-        if (btn) btn.disabled = false;
         if (generation === runGeneration) {
+            manualRefineBusy = false;
+            if (btn) btn.disabled = false;
             document.getElementById('calculateBtn').disabled = !validateHands().ok;
             const totalKr = computeKaplanRubens(state.n) + computeKaplanRubens(state.s);
             const candidates = intelligentContractCandidates(state.n, state.s, totalKr, lastContractTables);
